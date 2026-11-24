@@ -24,14 +24,14 @@ from dataclasses import dataclass
 @dataclass
 class Config:
     vocab_size: int = 32768
-    d_model: int = 640
+    d_model: int = 128
     n_layers: int = 20
-    n_heads: int = 10
+    n_heads: int = 8
     n_kv_heads: int = 2
     head_dim: int = 64
-    ffn_dim: int = 1792       # was 2048
+    ffn_dim: int = 1408       # was 2048
     ple_dim: int = 32
-    max_seq: int = 16384
+    max_seq: int = 4096
     rope_theta: float = 10000.0
     norm_eps: float = 1e-6
 

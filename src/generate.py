@@ -10,21 +10,24 @@ from model import Config, SLM
 prompt = sys.argv[1] if len(sys.argv) > 1 else "The history of"
 n_new = int(sys.argv[2]) if len(sys.argv) > 2 else 80
 
-temperature = 0.4            # lower = more stable (good for arithmetic/logic)
-top_p = 0.9
-repetition_penalty = 1.05    # 1.0 disables it; 1.2 was too aggressive for short answers
+temperature = 0.01           # lower = more stable (good for arithmetic/logic) 0.4
+top_p = 1.0                  # 0.9
+repetition_penalty = 1.0    # 1.0 disables it; 1.2 was too aggressive for short answers
 
 # Fallback stop strings, in case the model doesn't emit <eos>.
 # Adjust these to match your training format (e.g. "Q:", "###").
 STOP_STRINGS = ["\n\n"]
 # ------------------------------------------
 
-ckpt = torch.load("checkpoints/reasoning_cont_latest.pt", map_location="cpu")
+ckpt = torch.load("checkpoints/reasoning_cont_best_weights.pt", map_location="cpu")
 cfg = Config(**ckpt["cfg"])
 model = SLM(cfg)
 model.load_state_dict(ckpt["model"])
 model.eval()
-print(f"checkpoint from step {ckpt['step']}, val loss {ckpt['val_loss']:.3f}\n")
+print(
+    f"Checkpoint from step {ckpt.get('step', 'unknown')}, "
+    f"val loss {ckpt.get('val_loss', 'not stored')}\n"
+)
 
 tok = Tokenizer.from_file("tokenizer/tokenizer.json")
 eos_id = tok.token_to_id("<eos>")
