@@ -1,20 +1,3 @@
-"""
-model_32k.py  -  SLM with 32k vocab and 32k context support.
-
-Changes compared with the old model.py
---------------------------------------
-1. vocab_size 16384 -> 32768 (matches tokenizer32k), max_seq 2048 -> 32768
-2. rope_theta 10000 -> 500000 (needed so positions far apart stay distinguishable at long context)
-3. RMSNorm and RoPE are computed in float32 but return the input dtype, so q/k/v stay bf16
-   (faster attention, less memory than the old version where q and k silently became float32)
-4. Grouped-query attention uses enable_gqa=True: no repeat_interleave copy of K and V
-5. Chunked cross-entropy loss inside the model: the (tokens x 32768) logits tensor is never
-   built in full, it is computed 2048 tokens at a time and recomputed in backward.
-   Without this a 32k-token sequence would need ~4 GB just for float32 logits.
-6. z-loss (tiny penalty on log(sum(exp(logits)))) keeps the logits from drifting, helps bf16 stability
-7. Optional gradient checkpointing (model.grad_ckpt = True) so long sequences fit in 8 GB
-"""
-
 import math
 from dataclasses import dataclass
 
@@ -26,16 +9,16 @@ from torch.utils.checkpoint import checkpoint
 
 @dataclass
 class Config:
-    vocab_size: int = 32768        # must match the tokenizer (tokenizer32k) - 32768
-    d_model: int = 512             # size of token representation
-    n_layers: int = 22             # number of transformer blocks d=20
-    n_heads: int = 8               # query heads d=8
-    n_kv_heads: int = 2            # key/value heads (GQA) d=2
-    head_dim: int = 64             # n_heads * head_dim = d_model
-    ffn_dim: int = 1664            # SwiGLU hidden size d=1408
-    ple_dim: int = 16              # per-layer-embedding size
-    max_seq: int = 32768           # longest sequence the RoPE table supports
-    rope_theta: float = 500000.0   # RoPE base frequency (large = better long context)
+    vocab_size: int = 16384      # matches the 16k tokenizer / reasoning_cont checkpoint (file name is historical)
+    d_model: int = 512
+    n_layers: int = 20
+    n_heads: int = 8
+    n_kv_heads: int = 2
+    head_dim: int = 64
+    ffn_dim: int = 1408
+    ple_dim: int = 32
+    max_seq: int = 2048          # the train script can override this with --max_seq
+    rope_theta: float = 10000.0  # the train script can override this with --rope_theta
     norm_eps: float = 1e-6
 
 
@@ -95,7 +78,14 @@ class Attention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        # GQA: copy each KV head so K/V match the query heads. Do NOT use enable_gqa=True:
+        # on this GPU it falls back to the math backend and uses several GB more memory.
+        group = c.n_heads // c.n_kv_heads
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
         out = out.transpose(1, 2).reshape(B, T, c.n_heads * c.head_dim)
         return self.o_proj(out)
 
@@ -134,8 +124,10 @@ class SLM(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        self.grad_ckpt = False      # set to True from train script to save activation memory
-        self.loss_chunk = 2048      # tokens per logits chunk in the loss
+
+        # Gradient checkpointing is OFF by default; the train script turns it on with --grad_ckpt.
+        self.grad_ckpt = False
+        self.loss_chunk = 2048
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.ple_table = nn.Embedding(cfg.vocab_size, cfg.n_layers * cfg.ple_dim)
@@ -145,13 +137,16 @@ class SLM(nn.Module):
         self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layers)])
         self.final_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight          # tied embeddings
+
+        # Tied embeddings
+        self.lm_head.weight = self.tok_emb.weight
 
         cos, sin = build_rope(cfg.max_seq, cfg.head_dim, cfg.rope_theta)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
         self.apply(self._init_weights)
+
         for name, p in self.named_parameters():
             if name.endswith(("o_proj.weight", "down_proj.weight", "ple_up.weight")):
                 nn.init.normal_(p, 0.0, 0.02 / math.sqrt(2 * cfg.n_layers))
@@ -161,7 +156,6 @@ class SLM(nn.Module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    # ---- loss on one chunk of tokens: returns (sum of CE, sum of logsumexp^2) ----
     def _ce_chunk(self, h, tgt):
         logits = self.lm_head(h).float()
         lse = torch.logsumexp(logits, dim=-1)
@@ -169,26 +163,31 @@ class SLM(nn.Module):
         return (lse - tgt_logit).sum(), lse.pow(2).sum()
 
     def forward(self, ids, targets=None, z_loss=1e-4):
-        """
-        targets is None  -> returns logits (B, T, vocab)   (for generation)
-        targets given    -> returns (loss, ce)
-                            loss = ce + z_loss * mean(logsumexp^2)  (use for backward)
-                            ce   = plain cross-entropy              (use for logging / validation)
-        """
         B, T = ids.shape
         cfg = self.cfg
+
         assert T <= cfg.max_seq, f"sequence {T} is longer than max_seq {cfg.max_seq}"
 
         x = self.tok_emb(ids)
 
+        # Convert embedding activations to the active autocast dtype (BF16 during CUDA training).
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            x = x.to(torch.get_autocast_dtype("cuda"))
+
         ple_tok = self.ple_table(ids).view(B, T, cfg.n_layers, cfg.ple_dim)
+        ple_tok = ple_tok.to(dtype=x.dtype)      # keep PLE in the same dtype as x
         ple_tok = ple_tok * math.sqrt(cfg.ple_dim)
+
         ple_ctx = self.ple_proj(x).view(B, T, cfg.n_layers, cfg.ple_dim)
         ple_ctx = self.ple_proj_norm(ple_ctx)
+
         ple = (ple_tok + ple_ctx) / math.sqrt(2.0)
 
-        cos, sin = self.cos[:T], self.sin[:T]
+        cos = self.cos[:T]
+        sin = self.sin[:T]
+
         use_ckpt = self.grad_ckpt and self.training and torch.is_grad_enabled()
+
         for i, block in enumerate(self.blocks):
             if use_ckpt:
                 x = checkpoint(block, x, cos, sin, ple[:, :, i], use_reentrant=False)
@@ -203,18 +202,25 @@ class SLM(nn.Module):
         h = x.reshape(-1, cfg.d_model)
         t = targets.reshape(-1)
         n = h.shape[0]
+
         ce_sum = torch.zeros((), device=h.device, dtype=torch.float32)
         z_sum = torch.zeros((), device=h.device, dtype=torch.float32)
+
         for s in range(0, n, self.loss_chunk):
-            hs, ts = h[s:s + self.loss_chunk], t[s:s + self.loss_chunk]
+            hs = h[s:s + self.loss_chunk]
+            ts = t[s:s + self.loss_chunk]
+
             if torch.is_grad_enabled() and self.training:
                 a, b = checkpoint(self._ce_chunk, hs, ts, use_reentrant=False)
             else:
                 a, b = self._ce_chunk(hs, ts)
+
             ce_sum = ce_sum + a
             z_sum = z_sum + b
+
         ce = ce_sum / n
         loss = ce + z_loss * (z_sum / n)
+
         return loss, ce.detach()
 
 
@@ -227,7 +233,9 @@ def count_params(model):
 if __name__ == "__main__":
     cfg = Config()
     model = SLM(cfg)
+
     total, ple = count_params(model)
+
     print(f"total parameters : {total:,}")
     print(f"PLE lookup table : {ple:,}")
     print(f"without PLE table: {total - ple:,}")
@@ -240,15 +248,18 @@ if __name__ == "__main__":
     print("logits shape     :", tuple(logits.shape))
 
     ref = F.cross_entropy(logits.float().view(-1, cfg.vocab_size), tgt.view(-1))
-    model.loss_chunk = 50          # force several chunks to test the chunked loss
+
+    model.loss_chunk = 50
     loss, ce = model(ids, tgt, z_loss=0.0)
+
     print(f"reference CE     : {ref.item():.5f}")
-    print(f"chunked CE       : {ce.item():.5f}   (must match the line above)")
+    print(f"chunked CE       : {ce.item():.5f}")
     print(f"random guessing  : {math.log(cfg.vocab_size):.3f}")
 
-    # backward through chunked loss + gradient checkpointing must work
     model.train()
     model.grad_ckpt = True
+
     loss, ce = model(ids, tgt)
     loss.backward()
+
     print("backward with grad checkpointing OK")

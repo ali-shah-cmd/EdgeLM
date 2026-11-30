@@ -10,8 +10,8 @@ from model import Config, SLM
 prompt = sys.argv[1] if len(sys.argv) > 1 else "The history of"
 n_new = int(sys.argv[2]) if len(sys.argv) > 2 else 80
 
-temperature = 0.01           # lower = more stable (good for arithmetic/logic) 0.4
-top_p = 1.0                  # 0.9
+temperature = 0.4          # lower = more stable (good for arithmetic/logic) 0.4 for greedy 0.01
+top_p = 0.9               # 0.9 for greedy 1.0
 repetition_penalty = 1.0    # 1.0 disables it; 1.2 was too aggressive for short answers
 
 # Fallback stop strings, in case the model doesn't emit <eos>.
@@ -19,7 +19,7 @@ repetition_penalty = 1.0    # 1.0 disables it; 1.2 was too aggressive for short 
 STOP_STRINGS = ["\n\n"]
 # ------------------------------------------
 
-ckpt = torch.load("checkpoints/reasoning_cont_best_weights.pt", map_location="cpu")
+ckpt = torch.load("checkpoints/ctx8k_latest.pt", map_location="cpu")
 cfg = Config(**ckpt["cfg"])
 model = SLM(cfg)
 model.load_state_dict(ckpt["model"])

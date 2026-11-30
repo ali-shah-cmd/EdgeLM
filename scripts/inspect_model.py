@@ -188,12 +188,12 @@ def main():
     parser.add_argument("--vocab_size", type=int, default=32768)
     parser.add_argument("--d_model", type=int, default=640)
     parser.add_argument("--n_layers", type=int, default=18)
-    parser.add_argument("--n_heads", type=int, default=2)
-    parser.add_argument("--n_kv_heads", type=int, default=1)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--n_kv_heads", type=int, default=2)
     parser.add_argument("--head_dim", type=int, default=64)
     parser.add_argument("--ffn_dim", type=int, default=1408)
-    parser.add_argument("--ple_dim", type=int, default=32)
-    parser.add_argument("--max_seq", type=int, default=16384)
+    parser.add_argument("--ple_dim", type=int, default=16)
+    parser.add_argument("--max_seq", type=int, default=32768) #16384
     parser.add_argument("--seq", type=int, default=128,
                         help="Sequence length used for the activation-size test.")
     parser.add_argument("--out", default=None, help="Optional text file to save the report.")
